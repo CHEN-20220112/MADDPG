@@ -417,6 +417,26 @@ def get_config():
     )
     parser.add_argument("--huber_delta", type=float, default=10.0, help=" coefficience of huber loss.")
 
+    # Safe RL (Lagrangian) parameters
+    parser.add_argument(
+        "--use_lagrangian_cost",
+        action="store_true",
+        default=False,
+        help="Enable Lagrangian penalty using a safety cost from env infos (key 'safety_cost').",
+    )
+    parser.add_argument(
+        "--cost_budget",
+        type=float,
+        default=0.05,
+        help="Target average cost per blue agent per step (e.g., 0.05 means 5% of steps can violate).",
+    )
+    parser.add_argument(
+        "--lambda_lr",
+        type=float,
+        default=0.01,
+        help="Dual variable (lambda) learning rate for Lagrangian update.",
+    )
+
     # run parameters
     parser.add_argument(
         "--use_linear_lr_decay",

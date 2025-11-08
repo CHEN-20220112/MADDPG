@@ -39,7 +39,8 @@ def make_train_env(all_args):
             if use_battlefield:
                 from envs.env_battlefield import BattlefieldParallelEnv
 
-                env = BattlefieldParallelEnv()
+                # Ensure battlefield env allows red-agent respawn during training
+                env = BattlefieldParallelEnv(enable_respawn=True)
             else:
                 # 默认使用连续动作示例环境；如需离散动作，可切换到 DiscreteActionEnv
                 from envs.env_continuous import ContinuousActionEnv
@@ -67,7 +68,8 @@ def make_eval_env(all_args):
             if use_battlefield:
                 from envs.env_battlefield import BattlefieldParallelEnv
 
-                env = BattlefieldParallelEnv()
+                # Ensure battlefield env allows red-agent respawn during evaluation
+                env = BattlefieldParallelEnv(enable_respawn=True)
             else:
                 from envs.env_continuous import ContinuousActionEnv
                 env = ContinuousActionEnv()
@@ -109,15 +111,18 @@ def main(args):
     ) == False, "The simple_speaker_listener scenario can not use shared policy. Please check the config.py."
 
     # cuda
+    suppress_verbose = bool(getattr(all_args, "use_lagrangian_cost", False))
     if all_args.cuda and torch.cuda.is_available():
-        print("choose to use gpu...")
+        if not suppress_verbose:
+            print("choose to use gpu...")
         device = torch.device("cuda:0")
         torch.set_num_threads(all_args.n_training_threads)
         if all_args.cuda_deterministic:
             torch.backends.cudnn.benchmark = False
             torch.backends.cudnn.deterministic = True
     else:
-        print("choose to use cpu...")
+        if not suppress_verbose:
+            print("choose to use cpu...")
         device = torch.device("cpu")
         torch.set_num_threads(all_args.n_training_threads)
 

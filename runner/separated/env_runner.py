@@ -24,6 +24,12 @@ class EnvRunner(Runner):
         # Track blue team episode reward sums for plotting
         self._blue_avg_history = []  # store episode reward sums per log step
         self._blue_ep_index = []     # corresponding episode indices
+        # Track additional per-log metrics for plotting
+        self._avg_blue_collisions_history = []
+        self._avg_improver_history = []
+        self._avg_captures_history = []
+        self._avg_red_breaks_history = []
+        self._avg_coverage_history = []
         # --- Real-episode stats & window diagnostics ---
         # Per-env accumulator of blue-team returns within the current real episode
         from typing import List
@@ -37,6 +43,23 @@ class EnvRunner(Runner):
         # Approx event counters per window
         self._win_capture_steps = 0  # heuristic: #blue rewards >= 9 in steps across threads
         self._win_breach_events = 0  # from infos['red_breach_events']
+        # Additional window counters
+        self._win_blue_collisions = 0
+        self._win_improver_interventions = 0
+        # Track red success per env episode and last-5-episode average
+        from collections import deque
+        self._ep_red_success = np.zeros((self.n_rollout_threads,), dtype=np.int32)
+        self._last5_red_success = deque(maxlen=5)
+        # Capture statistics: per-env episode accumulator and windowed totals
+        self._ep_captures = np.zeros((self.n_rollout_threads,), dtype=np.int32)
+        self._ep_captures_since_log = []
+        # red success per-episode since last log (for windowed averaging)
+        self._ep_red_success_since_log = []
+        self._win_total_captures = 0
+        # Coverage accumulators (per env thread) and per-window finished-episode list
+        self._ep_cov_sum = np.zeros((self.n_rollout_threads,), dtype=np.float64)
+        self._ep_cov_cnt = np.zeros((self.n_rollout_threads,), dtype=np.int32)
+        self._ep_coverage_since_log = []
         # Cache blue indices once
         try:
             agent_names = getattr(self.envs.envs[0], "agent_names", None)
@@ -46,6 +69,22 @@ class EnvRunner(Runner):
                 self._blue_idx = []
         except Exception:
             self._blue_idx = []
+
+        # --- Lagrangian Safe RL settings ---
+        args = getattr(self, 'all_args', None)
+        self.use_lagrangian_cost = bool(getattr(args, 'use_lagrangian_cost', False))
+        self.cost_budget = float(getattr(args, 'cost_budget', 0.05))
+        self.lambda_lr = float(getattr(args, 'lambda_lr', 0.01))
+        self.lagrange_lambda = 0.0
+        self._roll_cost_sum = 0.0
+        self._roll_cost_count = 0
+        self._last_avg_cost = 0.0
+        self._win_protection_breach_events = 0
+        # Track last log timestamp to compute interval between logs
+        try:
+            self._last_log_time = float(time.time())
+        except Exception:
+            self._last_log_time = None
 
     def run(self):
         self.warmup()
@@ -72,6 +111,25 @@ class EnvRunner(Runner):
                 # Obser reward and next obs
                 obs, rewards, dones, infos = self.envs.step(actions_env)
 
+                # Apply Lagrangian penalty to rewards using per-agent safety_cost from infos (for blue agents)
+                if self.use_lagrangian_cost and hasattr(self, "_blue_idx"):
+                    try:
+                        E = rewards.shape[0]
+                        A = rewards.shape[1]
+                        for ei in range(E):
+                            info_list = infos[ei] if isinstance(infos, (list, tuple)) else []
+                            for aj in (self._blue_idx if len(self._blue_idx) > 0 else range(A)):
+                                cost = 0.0
+                                if isinstance(info_list, (list, tuple)) and aj < len(info_list):
+                                    info = info_list[aj] or {}
+                                    if isinstance(info, dict):
+                                        cost = float(info.get("safety_cost", 0.0))
+                                rewards[ei, aj, 0] = rewards[ei, aj, 0] - (self.lagrange_lambda * cost)
+                                self._roll_cost_sum += float(cost)
+                                self._roll_cost_count += 1
+                    except Exception:
+                        pass
+
                 # --- accumulate real-episode metrics & window diagnostics ---
                 try:
                     import numpy as _np
@@ -89,14 +147,60 @@ class EnvRunner(Runner):
                         # Heuristic capture counting: reward spikes near +10
                         self._win_capture_steps += int(_np.sum(blue_step_entries >= 9.0))
 
-                    # Breach events from infos (duplicated per agent; read once per env)
+                    # Breach events and other metrics from infos (duplicated per agent; read once per env)
                     try:
-                        # infos is np.array of length E; each element is List[dict] per agent
+                        # infos is np.array/list of length E; each element is List[dict] per agent (ordered by agent_names)
                         for i in range(len(infos)):
                             info_list = infos[i]
-                            if isinstance(info_list, (list, tuple)) and len(info_list) > 0:
-                                ev = int(info_list[0].get("red_breach_events", 0)) if isinstance(info_list[0], dict) else 0
-                                self._win_breach_events += ev
+                            # Normalize numpy arrays to Python lists for consistent processing
+                            if isinstance(info_list, _np.ndarray):
+                                info_list = info_list.tolist()
+                            if not isinstance(info_list, (list, tuple)) or len(info_list) == 0:
+                                continue
+                            # Aggregate step-level events across all agent infos (some agents may be absent at this step)
+                            # Global step-events are duplicated per agent in infos; use max across agents to avoid overcounting
+                            try:
+                                red_succ = int(max(int(d.get("red_attack_success", 0)) for d in info_list if isinstance(d, dict)))
+                            except Exception:
+                                red_succ = 0
+                            try:
+                                ev = int(max(int(d.get("red_breach_events", 0)) for d in info_list if isinstance(d, dict)))
+                            except Exception:
+                                ev = 0
+                            try:
+                                gev = int(max(int(d.get("protection_breach_events", 0)) for d in info_list if isinstance(d, dict)))
+                            except Exception:
+                                gev = 0
+                            # captures_total is duplicated across present agents; take max to avoid over-count
+                            try:
+                                cap_total = int(max(int(d.get("captures_total", 0)) for d in info_list if isinstance(d, dict)))
+                            except Exception:
+                                cap_total = 0
+
+                            self._ep_red_success[i] += red_succ
+                            self._win_breach_events += ev
+                            self._win_protection_breach_events += gev
+                            if cap_total > 0:
+                                self._win_total_captures += cap_total
+                                self._ep_captures[i] += cap_total
+
+                            # blue collisions & improver interventions: sum over blue agent indices
+                            if hasattr(self, "_blue_idx") and len(self._blue_idx) > 0:
+                                for aj in self._blue_idx:
+                                    if aj < len(info_list) and isinstance(info_list[aj], dict):
+                                        self._win_blue_collisions += int(info_list[aj].get("collision", 0))
+                                        self._win_improver_interventions += int(info_list[aj].get("action_improver", 0))
+                            # coverage fraction (duplicated per agent): take max across agents
+                            try:
+                                cov = float(max(float(d.get("coverage_fraction", 0.0)) for d in info_list if isinstance(d, dict)))
+                            except Exception:
+                                cov = 0.0
+                            # accumulate coverage step values per env thread
+                            try:
+                                self._ep_cov_sum[i] += float(cov)
+                                self._ep_cov_cnt[i] += 1
+                            except Exception:
+                                pass
                     except Exception:
                         pass
 
@@ -108,6 +212,29 @@ class EnvRunner(Runner):
                             if ended:
                                 self._ep_blue_returns_since_log.append(float(self._ep_blue_return_acc[i]))
                                 self._ep_blue_return_acc[i] = 0.0
+                                try:
+                                    self._last5_red_success.append(int(self._ep_red_success[i]))
+                                except Exception:
+                                    pass
+                                # push captures & red success counts for this finished episode
+                                try:
+                                    self._ep_captures_since_log.append(int(self._ep_captures[i]))
+                                except Exception:
+                                    pass
+                                try:
+                                    self._ep_red_success_since_log.append(int(self._ep_red_success[i]))
+                                except Exception:
+                                    pass
+                                self._ep_red_success[i] = 0
+                                self._ep_captures[i] = 0
+                                # finalize coverage average for this finished episode
+                                try:
+                                    if self._ep_cov_cnt[i] > 0:
+                                        self._ep_coverage_since_log.append(float(self._ep_cov_sum[i] / float(self._ep_cov_cnt[i])))
+                                except Exception:
+                                    pass
+                                self._ep_cov_sum[i] = 0.0
+                                self._ep_cov_cnt[i] = 0
                 except Exception:
                     pass
 
@@ -130,6 +257,15 @@ class EnvRunner(Runner):
             self.compute()
             train_infos = self.train()
 
+            # Lagrangian dual update after rollout
+            if self.use_lagrangian_cost and self._roll_cost_count > 0:
+                avg_cost = float(self._roll_cost_sum / max(1, self._roll_cost_count))
+                new_lambda = self.lagrange_lambda + self.lambda_lr * (avg_cost - self.cost_budget)
+                self.lagrange_lambda = float(max(0.0, new_lambda))
+                self._last_avg_cost = float(avg_cost)
+                self._roll_cost_sum = 0.0
+                self._roll_cost_count = 0
+
             # post process
             total_num_steps = (episode + 1) * self.episode_length * self.n_rollout_threads
 
@@ -141,103 +277,250 @@ class EnvRunner(Runner):
             # log information
             if episode % self.log_interval == 0:
                 end = time.time()
-                print(
-                    "\n Scenario {} Algo {} Exp {} updates {}/{} episodes, total num timesteps {}/{}, FPS {}.\n".format(
-                        self.all_args.scenario_name,
-                        self.algorithm_name,
-                        self.experiment_name,
-                        episode,
-                        episodes,
-                        total_num_steps,
-                        self.num_env_steps,
-                        int(total_num_steps / (end - start)),
-                    )
-                )
 
-                if self.env_name == "MPE":
-                    for agent_id in range(self.num_agents):
-                        idv_rews = []
-                        for info in infos:
-                            if "individual_reward" in info[agent_id].keys():
-                                idv_rews.append(info[agent_id]["individual_reward"])
-                        train_infos[agent_id].update({"individual_rewards": np.mean(idv_rews)})
-                        # Log sum of episode rewards (sum over time, then average over env threads)
-                        # buffer.rewards shape: [T, E, 1]
-                        ep_sum = float(np.mean(np.sum(self.buffer[agent_id].rewards, axis=0)))
-                        train_infos[agent_id].update({"sum_episode_rewards": ep_sum})
-                self.log_train(train_infos, total_num_steps)
+                if self.use_lagrangian_cost:
+                    # Minimal safe logging: only reward, cost, lambda, and protection breaches
+                    blue_sum = None
+                    try:
+                        agent_names = getattr(self.envs.envs[0], "agent_names", None)
+                        if agent_names:
+                            blue_idx = [i for i, n in enumerate(agent_names) if str(n).startswith("blue")]
+                            if len(blue_idx) > 0:
+                                blue_values = []
+                                for i in blue_idx:
+                                    per_env_sum = np.sum(self.buffer[i].rewards, axis=0)  # [E, 1]
+                                    blue_values.append(float(np.mean(per_env_sum)))
+                                blue_sum = float(np.mean(blue_values))
+                                try:
+                                    self.writter.add_scalar("blue/episode_reward_sum", blue_sum, total_num_steps)
+                                except Exception:
+                                    pass
+                                self._blue_ep_index.append(int(episode))
+                                self._blue_avg_history.append(float(blue_sum))
+                                try:
+                                    self._export_blue_curve()
+                                except Exception:
+                                    pass
+                    except Exception:
+                        pass
 
-                # Team-specific logging for battlefield: print and record blue team episode reward sums
-                try:
-                    agent_names = getattr(self.envs.envs[0], "agent_names", None)
-                    if agent_names:
-                        blue_idx = [i for i, n in enumerate(agent_names) if str(n).startswith("blue")]
-                        if len(blue_idx) > 0:
-                            blue_values = []
-                            for i in blue_idx:
-                                # Sum over time axis, then average across env threads -> episode reward sum per env, averaged
-                                # self.buffer[i].rewards shape: [T, E, 1]
-                                per_env_sum = np.sum(self.buffer[i].rewards, axis=0)  # [E, 1]
-                                blue_values.append(float(np.mean(per_env_sum)))
-                            blue_sum = float(np.mean(blue_values))
-                            print("blue episode reward sum: {}".format(blue_sum))
-                            # TensorBoard scalar
-                            try:
-                                self.writter.add_scalar("blue/episode_reward_sum", blue_sum, total_num_steps)
-                            except Exception:
-                                pass
-                            # In-memory history for line plot
-                            self._blue_ep_index.append(int(episode))
-                            self._blue_avg_history.append(float(blue_sum))
-                            # Incrementally export the curve so it exists even if interrupted
-                            try:
-                                self._export_blue_curve()
-                            except Exception:
-                                pass
-                    # --- Real-episode stats (true episode segmentation) ---
-                    if hasattr(self, "_ep_blue_returns_since_log"):
-                        if len(self._ep_blue_returns_since_log) > 0:
-                            arr = np.asarray(self._ep_blue_returns_since_log, dtype=np.float32)
-                            real_cnt = int(arr.size)
-                            real_mean = float(arr.mean())
-                            real_min = float(arr.min())
-                            real_max = float(arr.max())
-                        else:
-                            real_cnt = 0
-                            real_mean = real_min = real_max = 0.0
+                    # TensorBoard: safety metrics
+                    try:
+                        if hasattr(self, 'writter') and self.writter is not None:
+                            self.writter.add_scalar("safe/lambda", float(self.lagrange_lambda), total_num_steps)
+                            self.writter.add_scalar("safe/budget", float(self.cost_budget), total_num_steps)
+                            self.writter.add_scalar("safe/avg_cost", float(self._last_avg_cost), total_num_steps)
+                            self.writter.add_scalar("events/window_protection_breach_events", int(self._win_protection_breach_events), total_num_steps)
+                    except Exception:
+                        pass
+
+                    # Single concise terminal line (add updates/time/FPS)
+                    try:
+                        elapsed = max(1e-6, (end - start))
+                        fps = int(total_num_steps / elapsed)
+                        # interval since last log
+                        try:
+                            interval = float(end - self._last_log_time) if self._last_log_time is not None else float(elapsed)
+                        except Exception:
+                            interval = float(elapsed)
                         print(
-                            "blue real-episode return: count={}, mean={:.3f}, min={:.3f}, max={:.3f}".format(
-                                real_cnt, real_mean, real_min, real_max
+                            "[safe] upd={}/{}  steps={}/{}  time={:.1f}s  intv={:.1f}s  fps={}  blue_reward_sum={:.6f}  cost_avg={:.6f}  lambda={:.4f}  protection_breaches={}".format(
+                                int(episode),
+                                int(episodes),
+                                int(total_num_steps),
+                                int(self.num_env_steps),
+                                float(elapsed),
+                                float(interval),
+                                int(fps),
+                                float(blue_sum) if blue_sum is not None else 0.0,
+                                float(self._last_avg_cost),
+                                float(self.lagrange_lambda),
+                                int(self._win_protection_breach_events),
+                            )
+                        )
+                        # write log-interval duration to TB
+                        try:
+                            if hasattr(self, 'writter') and self.writter is not None:
+                                self.writter.add_scalar("train/log_interval_seconds", float(interval), total_num_steps)
+                        except Exception:
+                            pass
+                        # update last log timestamp
+                        try:
+                            self._last_log_time = float(end)
+                        except Exception:
+                            pass
+                    except Exception:
+                        print(
+                            "[safe] cost_avg={:.6f}  lambda={:.4f}  protection_breaches={}".format(
+                                float(self._last_avg_cost), float(self.lagrange_lambda), int(self._win_protection_breach_events)
+                            )
+                        )
+
+                    # Reset exposed counters
+                    self._win_protection_breach_events = 0
+                    try:
+                        if hasattr(self, "_ep_blue_returns_since_log"):
+                            self._ep_blue_returns_since_log.clear()
+                    except Exception:
+                        pass
+
+                    # Still log training scalars silently
+                    self.log_train(train_infos, total_num_steps)
+                else:
+                    # Verbose logging when safety disabled
+                    # compute elapsed and interval for verbose branch
+                    try:
+                        elapsed = max(1e-6, (end - start))
+                        fps = int(total_num_steps / elapsed)
+                    except Exception:
+                        elapsed = 0.0
+                        fps = 0
+                    try:
+                        interval = float(end - self._last_log_time) if self._last_log_time is not None else float(elapsed)
+                    except Exception:
+                        interval = float(elapsed)
+                    print(
+                        "\n Scenario {} Algo {} Exp {} updates {}/{} episodes, total num timesteps {}/{}, time={:.1f}s  intv={:.1f}s  FPS {}.\n".format(
+                            self.all_args.scenario_name,
+                            self.algorithm_name,
+                            self.experiment_name,
+                            episode,
+                            episodes,
+                            total_num_steps,
+                            self.num_env_steps,
+                            float(elapsed),
+                            float(interval),
+                            int(fps),
+                        )
+                    )
+                    # compute interval since last log
+                    try:
+                        interval = float(end - self._last_log_time) if self._last_log_time is not None else float(max(1e-6, (end - start)))
+                    except Exception:
+                        interval = float(max(1e-6, (end - start)))
+                    try:
+                        if hasattr(self, 'writter') and self.writter is not None:
+                            self.writter.add_scalar("train/log_interval_seconds", float(interval), total_num_steps)
+                    except Exception:
+                        pass
+                    try:
+                        self._last_log_time = float(end)
+                    except Exception:
+                        pass
+
+                    if self.env_name == "MPE":
+                        for agent_id in range(self.num_agents):
+                            idv_rews = []
+                            for info in infos:
+                                if "individual_reward" in info[agent_id].keys():
+                                    idv_rews.append(info[agent_id]["individual_reward"])
+                            train_infos[agent_id].update({"individual_rewards": np.mean(idv_rews)})
+                            ep_sum = float(np.mean(np.sum(self.buffer[agent_id].rewards, axis=0)))
+                            train_infos[agent_id].update({"sum_episode_rewards": ep_sum})
+                    self.log_train(train_infos, total_num_steps)
+
+                    # Battlefield verbose logging
+                    try:
+                        agent_names = getattr(self.envs.envs[0], "agent_names", None)
+                        if agent_names:
+                            blue_idx = [i for i, n in enumerate(agent_names) if str(n).startswith("blue")]
+                            if len(blue_idx) > 0:
+                                blue_values = []
+                                for i in blue_idx:
+                                    per_env_sum = np.sum(self.buffer[i].rewards, axis=0)  # [E, 1]
+                                    blue_values.append(float(np.mean(per_env_sum)))
+                                blue_sum = float(np.mean(blue_values))
+                                print("blue episode reward sum: {}".format(blue_sum))
+                                try:
+                                    self.writter.add_scalar("blue/episode_reward_sum", blue_sum, total_num_steps)
+                                except Exception:
+                                    pass
+                                self._blue_ep_index.append(int(episode))
+                                self._blue_avg_history.append(float(blue_sum))
+                                try:
+                                    self._export_blue_curve()
+                                except Exception:
+                                    pass
+                        # Suppress printing/logging of per-window blue real-episode return stats
+                        # (was: blue real-episode return: count=..., mean=..., min=..., max=...)
+                        # We still compute finished_count to allow per-episode averaging of other window counters.
+                        if hasattr(self, "_ep_blue_returns_since_log"):
+                            if len(self._ep_blue_returns_since_log) > 0:
+                                arr = np.asarray(self._ep_blue_returns_since_log, dtype=np.float32)
+                                finished_count = int(arr.size)
+                                # Keep the per-episode lists cleared after sampling
+                            else:
+                                finished_count = 0
+                            self._ep_blue_returns_since_log.clear()
+
+                        # Suppress printing of window-level nonzero ratio, capture_steps, breach_events,
+                        # protection_breach_events and last5_avg_red_success as requested.
+                        # Compute per-finished-episode averages for blue collisions and improver interventions
+                        finished = finished_count if 'finished_count' in locals() else 0
+                        avg_blue_collisions_per_ep = float(self._win_blue_collisions) / float(finished) if finished > 0 else 0.0
+                        avg_improver_interventions_per_ep = float(self._win_improver_interventions) / float(finished) if finished > 0 else 0.0
+                        print(
+                            "avg blue_collisions/episode={:.3f}  avg improver_interventions/episode={:.3f}".format(
+                                avg_blue_collisions_per_ep, avg_improver_interventions_per_ep
+                            )
+                        )
+                        # Average captures and red-breaks per finished episode in the last window
+                        avg_captures_per_ep = float(np.mean(self._ep_captures_since_log)) if len(self._ep_captures_since_log) > 0 else 0.0
+                        avg_red_breach_per_ep = float(np.mean(self._ep_red_success_since_log)) if len(self._ep_red_success_since_log) > 0 else 0.0
+                        avg_coverage_per_ep = float(np.mean(self._ep_coverage_since_log)) if len(self._ep_coverage_since_log) > 0 else 0.0
+                        print(
+                            "avg captures/episode={:.3f}  avg red_breaks/episode={:.3f}  avg coverage/episode={:.2%}".format(
+                                avg_captures_per_ep, avg_red_breach_per_ep, avg_coverage_per_ep
                             )
                         )
                         try:
-                            self.writter.add_scalar("blue/real_ep_return_mean", real_mean, total_num_steps)
-                            self.writter.add_scalar("blue/real_ep_return_count", real_cnt, total_num_steps)
+                            # Emit per-episode averaged collision/intervention scalars instead of window totals
+                            self.writter.add_scalar("events/avg_blue_collisions_per_episode", float(avg_blue_collisions_per_ep), total_num_steps)
+                            self.writter.add_scalar("events/avg_improver_interventions_per_episode", float(avg_improver_interventions_per_ep), total_num_steps)
+                            self.writter.add_scalar("events/avg_captures_per_episode", float(avg_captures_per_ep), total_num_steps)
+                            self.writter.add_scalar("events/avg_red_breaks_per_episode", float(avg_red_breach_per_ep), total_num_steps)
+                            self.writter.add_scalar("events/avg_coverage_per_episode", float(avg_coverage_per_ep), total_num_steps)
                         except Exception:
                             pass
-                        # clear buffer for next log window
-                        self._ep_blue_returns_since_log.clear()
-
-                    # --- Window diagnostics: non-zero ratio & event counts ---
-                    nz_ratio = (self._win_blue_nz / self._win_blue_total) if self._win_blue_total > 0 else 0.0
-                    print(
-                        "window blue nonzero-reward ratio: {:.3%}  capture_steps≈{}  breach_events={}".format(
-                            nz_ratio, int(self._win_capture_steps), int(self._win_breach_events)
-                        )
-                    )
-                    try:
-                        self.writter.add_scalar("blue/window_nonzero_ratio", nz_ratio, total_num_steps)
-                        self.writter.add_scalar("events/window_capture_steps", int(self._win_capture_steps), total_num_steps)
-                        self.writter.add_scalar("events/window_breach_events", int(self._win_breach_events), total_num_steps)
+                        # Persist per-log histories and export CSV/PNG
+                        try:
+                            self._avg_blue_collisions_history.append(avg_blue_collisions_per_ep)
+                            self._avg_improver_history.append(avg_improver_interventions_per_ep)
+                            self._avg_captures_history.append(avg_captures_per_ep)
+                            self._avg_red_breaks_history.append(avg_red_breach_per_ep)
+                            self._avg_coverage_history.append(avg_coverage_per_ep)
+                            # Ensure episode index aligned
+                            if not (hasattr(self, '_blue_ep_index') and len(self._blue_ep_index) > 0 and self._blue_ep_index[-1] == int(episode)):
+                                self._blue_ep_index.append(int(episode))
+                            try:
+                                self._export_event_curves()
+                            except Exception:
+                                pass
+                        except Exception:
+                            pass
+                        self._win_blue_nz = 0
+                        self._win_blue_total = 0
+                        self._win_capture_steps = 0
+                        self._win_breach_events = 0
+                        self._win_protection_breach_events = 0
+                        self._win_blue_collisions = 0
+                        self._win_improver_interventions = 0
+                        # reset episode-level windows
+                        try:
+                            self._ep_captures_since_log.clear()
+                        except Exception:
+                            pass
+                        try:
+                            self._ep_red_success_since_log.clear()
+                        except Exception:
+                            pass
+                        try:
+                            self._ep_coverage_since_log.clear()
+                        except Exception:
+                            pass
+                        self._win_total_captures = 0
                     except Exception:
                         pass
-                    # reset window counters
-                    self._win_blue_nz = 0
-                    self._win_blue_total = 0
-                    self._win_capture_steps = 0
-                    self._win_breach_events = 0
-                except Exception:
-                    pass
 
             # eval
             if episode % self.eval_interval == 0 and self.use_eval:
@@ -277,6 +560,104 @@ class EnvRunner(Runner):
             plt.tight_layout()
             plt.savefig(png_path, dpi=150)
             plt.close()
+        except Exception:
+            pass
+
+    def _export_event_curves(self):
+        """Export CSV + PNG for collisions/improver/captures/red_breaks histories.
+        Uses the same episode index series as `_blue_ep_index`.
+        """
+        if not (hasattr(self, "_blue_ep_index") and len(self._blue_ep_index) > 0):
+            return
+        import numpy as _np
+        save_dir = str(self.run_dir)
+        # Prepare data arrays
+        idx = _np.array(self._blue_ep_index, dtype=_np.int32)
+        try:
+            # CSVs
+            if len(self._avg_blue_collisions_history) == len(idx):
+                csv_path = os.path.join(save_dir, "avg_blue_collisions_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._avg_blue_collisions_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,avg_blue_collisions_per_episode", comments="")
+            if len(self._avg_improver_history) == len(idx):
+                csv_path = os.path.join(save_dir, "avg_improver_interventions_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._avg_improver_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,avg_improver_interventions_per_episode", comments="")
+            if len(self._avg_captures_history) == len(idx):
+                csv_path = os.path.join(save_dir, "avg_captures_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._avg_captures_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,avg_captures_per_episode", comments="")
+            if len(self._avg_red_breaks_history) == len(idx):
+                csv_path = os.path.join(save_dir, "avg_red_breaks_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._avg_red_breaks_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,avg_red_breaks_per_episode", comments="")
+            if len(self._avg_coverage_history) == len(idx):
+                csv_path = os.path.join(save_dir, "avg_coverage_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._avg_coverage_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,avg_coverage_per_episode", comments="")
+        except Exception:
+            pass
+
+        # PNG plots
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+            # collisions
+            if len(self._avg_blue_collisions_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._avg_blue_collisions_history, label="avg_blue_collisions_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel("Avg Collisions / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, "avg_blue_collisions_per_episode.png"), dpi=150)
+                plt.close()
+            # improver
+            if len(self._avg_improver_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._avg_improver_history, label="avg_improver_interventions_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel("Avg Improver Interventions / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, "avg_improver_interventions_per_episode.png"), dpi=150)
+                plt.close()
+            # captures
+            if len(self._avg_captures_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._avg_captures_history, label="avg_captures_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel("Avg Captures / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, "avg_captures_per_episode.png"), dpi=150)
+                plt.close()
+            # red breaks
+            if len(self._avg_red_breaks_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._avg_red_breaks_history, label="avg_red_breaks_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel("Avg Red Breaks / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, "avg_red_breaks_per_episode.png"), dpi=150)
+                plt.close()
+            # coverage
+            if len(self._avg_coverage_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._avg_coverage_history, label="avg_coverage_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel("Avg Coverage Fraction / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, "avg_coverage_per_episode.png"), dpi=150)
+                plt.close()
         except Exception:
             pass
 

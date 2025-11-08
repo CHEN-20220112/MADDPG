@@ -26,11 +26,22 @@ gamma=0.99
 gae_lambda=0.95
 lr=3e-4
 
-save_interval=10  # Save checkpoint every 10 updates
+# Safe RL (Lagrangian) settings (temporarily disabled)
+use_lagrangian_cost=0           # set 1 to enable Lagrangian penalty; 0 disables and omits the flag
+cost_budget=0.05                # target avg cost per blue agent-step
+lambda_lr=0.01                  # dual variable learning rate
+
+save_interval=100  # Save checkpoint every 100 updates
 
 echo "env=${env} scenario=${scenario} algo=${algo} exp=${exp} seeds=${seed_max}"
 for seed in $(seq ${seed_max}); do
   echo "seed=${seed}"
+  # Conditionally include the --use_lagrangian_cost flag
+  extra_flags=""
+  if [ "${use_lagrangian_cost}" = "1" ]; then
+    extra_flags="--use_lagrangian_cost"
+  fi
+
   python train/train.py \
     --env_name ${env} \
     --scenario_name ${scenario} \
@@ -49,6 +60,9 @@ for seed in $(seq ${seed_max}); do
     --gamma ${gamma} \
     --gae_lambda ${gae_lambda} \
     --lr ${lr} \
+  ${extra_flags} \
+  --cost_budget ${cost_budget} \
+  --lambda_lr ${lambda_lr} \
     --use_ReLU \
     --gain 0.01 \
     --device ${device}

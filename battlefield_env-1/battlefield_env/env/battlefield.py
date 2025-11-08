@@ -1,3 +1,4 @@
+import os
 import numpy as np
 import functools
 import math
@@ -10,6 +11,8 @@ MAP_SIZE = 100.0
 CENTER_X, CENTER_Y = MAP_SIZE / 2, MAP_SIZE / 2
 BUILDING_RADIUS = 5.0
 LAST_DEFENSE_RADIUS = 15.0  # 最后防线（红色光圈）半径
+# 安全强化学习用：基地保护圈半径（渲染中原为硬编码 35）
+PROTECTION_RADIUS = 35.0
 RED_RADIUS = 0.5
 BLUE_RADIUS = 1.5
 OBSTACLE_RADIUS = 2.5
@@ -23,7 +26,15 @@ SAFE_MARGIN = 0.5
 COLLISION_PENALTY = -2.0  # 旧：碰撞惩罚；新需求：不再计入奖励
 BREACH_BLUE_PENALTY = -10.0  # 红方突破最后防线时对蓝方的团队惩罚（总量）
 DT = 0.1
-MAX_STEPS = 500
+# Episode step cap (was previously a fixed 500). We now allow overriding and
+# define 200 as the default to align with training config episode_length.
+# Users can export BF_EPISODE_STEPS to change it and BF_END_ON_RED_CLEARED=1
+# to restore legacy early-termination when all reds are removed.
+DEFAULT_EPISODE_STEPS = 200
+try:
+    MAX_STEPS = int(float(os.environ.get("BF_EPISODE_STEPS", DEFAULT_EPISODE_STEPS)))
+except Exception:
+    MAX_STEPS = DEFAULT_EPISODE_STEPS
 EPS = 1e-6  # 防零极小值
 
 
@@ -56,6 +67,8 @@ class BattlefieldEnv(ParallelEnv):
         self.timestep = 0
         # 跟踪红方是否处于最后防线内，用于“进入事件”判定
         self._red_inside_defense_prev = set()
+        # 绿色保护圈（PROTECTION_RADIUS）进入事件跟踪
+        self._red_inside_protection_prev = set()
         # 红方重生冷却：被移除后需等待若干步才可重生
         self._respawn_cooldown_steps = 5  # 默认5步
         self._red_respawn_cooldown = {}
@@ -71,6 +84,20 @@ class BattlefieldEnv(ParallelEnv):
             self.ax = None
             self.plt = None
         self.np_random = np.random.RandomState()
+        # --- Coverage computation (blue capture-range union over protection circle) ---
+        # Grid-based approximation to avoid heavy geometry ops; configurable via env var BF_COVERAGE_GRID.
+        # Disabled by default? We'll enable by default with modest grid, can be turned off via BF_COVERAGE_ENABLE=0.
+        self._coverage_enable = str(os.environ.get("BF_COVERAGE_ENABLE", "1")).lower() in ["1","true","yes"]
+        try:
+            self._coverage_grid = int(float(os.environ.get("BF_COVERAGE_GRID", 64)))
+        except Exception:
+            self._coverage_grid = 64
+        self._coverage_pts = None  # shape [K,2] points inside protection circle
+        self._coverage_den = 0     # number of points inside protection circle
+        self._coverage_radius = float(BLUE_RADIUS + RED_RADIUS + ATTACK_DISTANCE)
+        # Per-episode accumulators
+        self._ep_coverage_sum = 0.0
+        self._ep_coverage_count = 0
         
     @staticmethod
     def _point_to_segment_distance(px, py, x1, y1, x2, y2):
@@ -113,17 +140,29 @@ class BattlefieldEnv(ParallelEnv):
         self._red_respawn_cooldown = {a: 0 for a in self.red_agents}
 
         self._force_separation()
+        # (Re)build coverage grid points once per episode if enabled
+        if self._coverage_enable:
+            self._build_coverage_grid()
         # 初始化红方是否在最后防线内的集合
         self._red_inside_defense_prev = set(
             a for a in self.red_agents if self._is_inside_last_defense(self.positions[a])
         )
-        
+        # 初始化红方是否在绿色保护圈内的集合
+        self._red_inside_protection_prev = set(
+            a for a in self.red_agents if self._is_inside_protection(self.positions[a])
+        )
+        # per-episode counters
+        self._episode_blue_collisions = 0
+        # reset coverage accumulators
+        self._ep_coverage_sum = 0.0
+        self._ep_coverage_count = 0
+
         observations = {agent: self._get_observation(agent) for agent in self.agents}
         infos = {agent: {} for agent in self.agents}
-        
+
         if self.render_mode == "human":
             self.render()
-            
+
         return observations, infos
 
     def _get_red_autopilot_action(self, agent):
@@ -250,7 +289,9 @@ class BattlefieldEnv(ParallelEnv):
         collision_penalties = {agent: 0.0 for agent in self.possible_agents}  # 将不计入奖励，仅保留变量以最小改动
         # 记录本步由蓝方造成的“捕获”事件计数（在重生前统计，供奖励使用）
         captured_by_blue = {blue: 0 for blue in self.blue_agents}
-        
+        # track per-step blue collisions
+        step_blue_collision = {}
+
         for agent in self.agents:
             if agent.startswith('red'):
                 action = self._get_red_autopilot_action(agent)
@@ -336,6 +377,9 @@ class BattlefieldEnv(ParallelEnv):
                 self.velocities[agent] = (new_vx, new_vy)
             else:
                 self.velocities[agent] = (0.0, 0.0)
+                if agent.startswith('blue'):
+                    step_blue_collision[agent] = 1
+                    self._episode_blue_collisions += 1
                 # 新需求：碰撞不再惩罚
                 # collision_penalties[agent] += COLLISION_PENALTY
         
@@ -362,6 +406,12 @@ class BattlefieldEnv(ParallelEnv):
         )
         red_breach_events = red_inside_now - getattr(self, "_red_inside_defense_prev", set())
         self._red_inside_defense_prev = red_inside_now
+        # 统计红方“进入绿色保护圈”（进入事件）
+        red_inside_protection_now = set(
+            a for a in self.red_agents if a in self.agents and self._is_inside_protection(self.positions[a])
+        )
+        protection_breach_events = red_inside_protection_now - getattr(self, "_red_inside_protection_prev", set())
+        self._red_inside_protection_prev = red_inside_protection_now
         
         # 蓝色捕获红色检测（在重生前统计，并记录到 captured_by_blue）
         for blue in self.blue_agents:
@@ -467,14 +517,15 @@ class BattlefieldEnv(ParallelEnv):
         for a in terminated_this_step:
             terminations[a] = True
 
-        # 回合终止判定：
-        # - 默认行为（enable_respawn=False）：当三个红色智能体均被移除时，立刻终止整回合；
-        # - 若启用重生（enable_respawn=True）：不要因为红方暂时清零而终止，允许其在冷却结束后重生；
-        #   此时仅受时间上限 MAX_STEPS 约束。
-        alive_reds_next = [r for r in self.red_agents if (r in self.agents and r not in terminated_this_step)]
-        if len(alive_reds_next) == 0 and not getattr(self, "enable_respawn", False):
-            for a in self.possible_agents:
-                terminations[a] = True
+        # 回合终止判定（新）：只依据固定步长上限 MAX_STEPS 结束整回合，不再因为红方清零而提前结束。
+        # 如需恢复旧逻辑，可设置环境变量 BF_END_ON_RED_CLEARED=1。
+        end_on_red_cleared = str(os.environ.get("BF_END_ON_RED_CLEARED", "0")).lower() in ["1","true","yes"]
+        if end_on_red_cleared and not getattr(self, "enable_respawn", False):
+            # 兼容旧逻辑（可选）：红方清零即提前结束
+            alive_reds_next = [r for r in self.red_agents if (r in self.agents and r not in terminated_this_step)]
+            if len(alive_reds_next) == 0:
+                for a in self.possible_agents:
+                    terminations[a] = True
         
         # 基于“本步开始的在世智能体集合”构造返回字典
         observations = {agent: self._get_observation(agent) for agent in agents_at_step_start}
@@ -483,13 +534,58 @@ class BattlefieldEnv(ParallelEnv):
         rewards = {agent: rewards.get(agent, 0.0) for agent in agents_at_step_start}
         terminations = {agent: terminations.get(agent, False) for agent in agents_at_step_start}
         truncations = {agent: truncations.get(agent, False) for agent in agents_at_step_start}
-        # 可选：将当前步的突破事件数量写入info，便于外部记录
+        # 可选：将当前步的事件数量写入info，便于外部记录
         if len(red_breach_events) > 0:
             for a in infos:
                 infos[a]["red_breach_events"] = len(red_breach_events)
+        if len(protection_breach_events) > 0:
+            for a in infos:
+                infos[a]["protection_breach_events"] = len(protection_breach_events)
         if red_attack_success:
             for a in infos:
                 infos[a]["red_attack_success"] = len(red_attack_success)
+        # 蓝方捕获计数（逐agent）以及本步总捕获数
+        total_captures = sum(captured_by_blue.values()) if captured_by_blue else 0
+        if total_captures > 0:
+            for a in infos:
+                # per-agent captures for blue agents; others get 0
+                if a.startswith('blue'):
+                    infos[a]["captures"] = int(captured_by_blue.get(a, 0))
+                else:
+                    infos[a].setdefault("captures", 0)
+                # also expose total captures this step
+                infos[a]["captures_total"] = int(total_captures)
+        else:
+            for a in infos:
+                infos[a].setdefault("captures", 0)
+                infos[a].setdefault("captures_total", 0)
+        # 蓝色碰撞事件标记（逐agent）
+        if step_blue_collision:
+            for a in infos:
+                if a.startswith('blue'):
+                    infos[a]["collision"] = int(step_blue_collision.get(a, 0))
+        # Coverage fraction (union of blue capture ranges within protection circle), step-level
+        if self._coverage_enable and self._coverage_den > 0 and self._coverage_pts is not None:
+            frac = self._compute_coverage_fraction()
+            self._ep_coverage_sum += float(frac)
+            self._ep_coverage_count += 1
+            for a in infos:
+                infos[a]["coverage_fraction"] = float(frac)
+        # 安全成本：蓝色智能体远离基地（超出保护圈）记为 cost=1.0，否则 0.0
+        # 同时在 info 中提供到中心距离，便于外部调试
+        for a in infos:
+            if a.startswith("blue"):
+                bx, by = self.positions.get(a, (CENTER_X, CENTER_Y))
+                d = math.hypot(bx - CENTER_X, by - CENTER_Y)
+                overflow = max(0.0, d - PROTECTION_RADIUS)
+                # 成本为超界比例（裁剪到 [0,1]）
+                prop = overflow / PROTECTION_RADIUS if PROTECTION_RADIUS > 1e-8 else 0.0
+                cost = float(min(1.0, prop))
+                infos[a]["safety_cost"] = cost
+                infos[a]["dist_to_center"] = float(d)
+            else:
+                # 红方不产生成本
+                infos[a].setdefault("safety_cost", 0.0)
         
         if self.render_mode == "human":
             self.render()
@@ -502,6 +598,44 @@ class BattlefieldEnv(ParallelEnv):
         ]
         
         return observations, rewards, terminations, truncations, infos
+
+    def _build_coverage_grid(self):
+        """Precompute raster points inside the protection circle for coverage approximation."""
+        N = max(8, int(self._coverage_grid))
+        # Uniform grid over protection circle bounding box
+        radius = PROTECTION_RADIUS
+        xmin = CENTER_X - radius
+        xmax = CENTER_X + radius
+        ymin = CENTER_Y - radius
+        ymax = CENTER_Y + radius
+        # Center points of grid cells
+        xs = np.linspace(xmin, xmax, N, dtype=np.float32)
+        ys = np.linspace(ymin, ymax, N, dtype=np.float32)
+        xx, yy = np.meshgrid(xs, ys, indexing='xy')
+        dx = xx - CENTER_X
+        dy = yy - CENTER_Y
+        mask = (dx*dx + dy*dy) <= (radius*radius)
+        pts = np.stack([xx[mask], yy[mask]], axis=1)
+        self._coverage_pts = pts  # shape [K,2]
+        self._coverage_den = int(pts.shape[0])
+
+    def _compute_coverage_fraction(self):
+        """Compute union coverage of blue capture ranges over precomputed protection points."""
+        pts = self._coverage_pts
+        if pts is None or self._coverage_den <= 0:
+            return 0.0
+        # Build union mask incrementally
+        union_mask = np.zeros((pts.shape[0],), dtype=bool)
+        r2 = self._coverage_radius * self._coverage_radius
+        for blue in self.blue_agents:
+            if blue in self.agents:
+                bx, by = self.positions.get(blue, (CENTER_X, CENTER_Y))
+                dx = pts[:, 0] - float(bx)
+                dy = pts[:, 1] - float(by)
+                inside = (dx*dx + dy*dy) <= r2
+                union_mask |= inside
+        covered = int(np.count_nonzero(union_mask))
+        return float(covered) / float(self._coverage_den)
     
     def _is_inside_last_defense(self, pos):
         x, y = pos
@@ -509,6 +643,13 @@ class BattlefieldEnv(ParallelEnv):
         dy = y - CENTER_Y
         dist = math.hypot(dx, dy)
         return dist < (LAST_DEFENSE_RADIUS + RED_RADIUS)  # 以红方半径判定进入
+
+    def _is_inside_protection(self, pos):
+        x, y = pos
+        dx = x - CENTER_X
+        dy = y - CENTER_Y
+        dist = math.hypot(dx, dy)
+        return dist < (PROTECTION_RADIUS + RED_RADIUS)
     
     def render(self):
         if self.render_mode == "human" and self.fig:
@@ -516,8 +657,8 @@ class BattlefieldEnv(ParallelEnv):
             # plot building
             building = self.plt.Circle((CENTER_X, CENTER_Y), BUILDING_RADIUS, color='green', fill=True)
             self.ax.add_patch(building)
-            # Add protection range circle for building
-            protection_range = self.plt.Circle((CENTER_X, CENTER_Y), 35, color='lightgreen', fill=False, linewidth=2)
+            # Add protection range circle for building（使用常量 PROTECTION_RADIUS）
+            protection_range = self.plt.Circle((CENTER_X, CENTER_Y), PROTECTION_RADIUS, color='lightgreen', fill=False, linewidth=2)
             self.ax.add_patch(protection_range)
             # Add last defense red ring
             last_defense = self.plt.Circle((CENTER_X, CENTER_Y), LAST_DEFENSE_RADIUS, color='red', fill=False, linewidth=2)

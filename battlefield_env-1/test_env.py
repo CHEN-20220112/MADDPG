@@ -4,7 +4,8 @@ from pettingzoo.test import parallel_api_test
 def test_environment():
     """测试环境是否符合PettingZoo的Parallel API规范"""
     # 这里将变量名从 env 改为 environment，避免与导入的 env 冲突
-    environment = env()
+    # Keep respawn disabled for API conformance tests (adding agents mid-episode may violate the test)
+    environment = env(enable_respawn=False)
     # 运行API兼容性测试，循环1000次
     parallel_api_test(environment, num_cycles=1000)
     print("环境API测试通过！")
@@ -12,7 +13,8 @@ def test_environment():
 def run_demo():
     """运行环境演示，可视化智能体交互过程"""
     # 创建带可视化的环境
-    environment = env(render_mode="human")
+    # For demo we enable respawn so red agents will re-appear after being removed
+    environment = env(render_mode="human", enable_respawn=True)
     # 重置环境，获取初始观察值
     observations, infos = environment.reset(seed=42)
     
