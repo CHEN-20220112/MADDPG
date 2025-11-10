@@ -86,18 +86,120 @@ class BattlefieldEnv(ParallelEnv):
         self.np_random = np.random.RandomState()
         # --- Coverage computation (blue capture-range union over protection circle) ---
         # Grid-based approximation to avoid heavy geometry ops; configurable via env var BF_COVERAGE_GRID.
-        # Disabled by default? We'll enable by default with modest grid, can be turned off via BF_COVERAGE_ENABLE=0.
+        # Enable by default with modest grid, can be turned off via BF_COVERAGE_ENABLE=0.
         self._coverage_enable = str(os.environ.get("BF_COVERAGE_ENABLE", "1")).lower() in ["1","true","yes"]
         try:
             self._coverage_grid = int(float(os.environ.get("BF_COVERAGE_GRID", 64)))
         except Exception:
             self._coverage_grid = 64
+        # If true, compute coverage over the annulus between LAST_DEFENSE_RADIUS (red ring) and
+        # PROTECTION_RADIUS (green ring) instead of the full protection disk.
+        self._coverage_annulus = str(os.environ.get("BF_COVERAGE_ANNULUS", "1")).lower() in ["1","true","yes"]
         self._coverage_pts = None  # shape [K,2] points inside protection circle
         self._coverage_den = 0     # number of points inside protection circle
         self._coverage_radius = float(BLUE_RADIUS + RED_RADIUS + ATTACK_DISTANCE)
         # Per-episode accumulators
         self._ep_coverage_sum = 0.0
         self._ep_coverage_count = 0
+        # --- Capability–Demand field (baseline) ---
+        # Enable via BF_FIELD_ENABLE (default: on). Uses the same raster grid as coverage.
+        self._field_enable = str(os.environ.get("BF_FIELD_ENABLE", "1")).lower() in ["1","true","yes"]
+        # Gaussian kernel sigma for capability field (map units)
+        try:
+            self._field_sigma = float(os.environ.get("BF_FIELD_SIGMA", 8.0))
+        except Exception:
+            self._field_sigma = 8.0
+        # Uniform baseline demand D0; use 1.0 as default unit-demand
+        try:
+            self._field_demand = float(os.environ.get("BF_FIELD_DEMAND", 1.0))
+        except Exception:
+            self._field_demand = 1.0
+        # Scale factor k applied to capability before saturation min(1,z)
+        try:
+            self._field_scale = float(os.environ.get("BF_FIELD_SCALE", 1.0))
+        except Exception:
+            self._field_scale = 1.0
+        # --- Reward shaping for field gap ---
+        # If BF_FIELD_GAP_ALPHA > 0, apply reward shaping to BLUE agents using field_gap each step.
+        # Modes:
+        #  - penalty (default):  r' = r - alpha * gap
+        #  - bonus:              r' = r + alpha * (1 - gap)
+        try:
+            self._field_gap_alpha = float(os.environ.get("BF_FIELD_GAP_ALPHA", 0.0))
+        except Exception:
+            self._field_gap_alpha = 0.0
+        self._field_gap_mode = str(os.environ.get("BF_FIELD_GAP_MODE", "penalty")).strip().lower()
+        # Blue ring-stay shaping: small per-step bonus when a blue agent stays in the annulus
+        # between LAST_DEFENSE_RADIUS and PROTECTION_RADIUS to encourage guarding the ring.
+        try:
+            self._ring_stay_alpha = float(os.environ.get("BF_RING_STAY_ALPHA", 0.0))
+        except Exception:
+            self._ring_stay_alpha = 0.0
+        # --- Advanced sector-based shaping (optional) ---
+        # Global enable
+        self._adv_shape_enable = str(os.environ.get("BF_ADV_SHAPING_ENABLE", "1")).lower() in ["1","true","yes"]
+        # Sector and threat parameters
+        try:
+            self._sector_deg = float(os.environ.get("BF_SECTOR_DEG", 30.0))
+        except Exception:
+            self._sector_deg = 30.0
+        try:
+            self._def_max_per_sector = int(float(os.environ.get("BF_DEF_MAX_PER_SECTOR", 2)))
+        except Exception:
+            self._def_max_per_sector = 2
+        try:
+            self._threat_pred_steps = int(float(os.environ.get("BF_THREAT_PRED_STEPS", 30)))  # 30 steps ~= 3s
+        except Exception:
+            self._threat_pred_steps = 30
+        try:
+            self._intercept_radius = float(os.environ.get("BF_INTERCEPT_RADIUS", 10.0))
+        except Exception:
+            self._intercept_radius = 10.0
+        try:
+            self._cluster_sigma = float(os.environ.get("BF_CLUSTER_SIGMA", 6.0))
+        except Exception:
+            self._cluster_sigma = 6.0
+        try:
+            self._cluster_threat_thresh = float(os.environ.get("BF_CLUSTER_THREAT_THRESH", 0.5))
+        except Exception:
+            self._cluster_threat_thresh = 0.5
+        # Weights
+        try:
+            self._w_cover_base = float(os.environ.get("BF_REWARD_COVER_BASE", 4.0))
+        except Exception:
+            self._w_cover_base = 4.0
+        try:
+            self._w_def_base = float(os.environ.get("BF_REWARD_DEF_BASE", 0.0))
+        except Exception:
+            self._w_def_base = 0.0
+        try:
+            self._w_def_gain = float(os.environ.get("BF_REWARD_DEF_GAIN", 6.0))
+        except Exception:
+            self._w_def_gain = 6.0
+        try:
+            self._w_excess = float(os.environ.get("BF_REWARD_EXCESS", 0.8))
+        except Exception:
+            self._w_excess = 0.8
+        try:
+            self._w_cluster = float(os.environ.get("BF_REWARD_CLUSTER", 0.5))
+        except Exception:
+            self._w_cluster = 0.5
+        try:
+            self._w_predeploy = float(os.environ.get("BF_PREDEPLOY_WEIGHT", 1.0))
+        except Exception:
+            self._w_predeploy = 1.0
+        # EMA and shaping limit
+        try:
+            self._gap_ema_beta = float(os.environ.get("BF_GAP_EMA_BETA", 0.8))
+        except Exception:
+            self._gap_ema_beta = 0.8
+        try:
+            self._team_shaping_limit = float(os.environ.get("BF_TEAM_SHAPING_LIMIT", 5.0))
+        except Exception:
+            self._team_shaping_limit = 5.0
+        # Per-episode accumulators for field gap (1 - satisfaction)
+        self._ep_fieldgap_sum = 0.0
+        self._ep_fieldgap_count = 0
         
     @staticmethod
     def _point_to_segment_distance(px, py, x1, y1, x2, y2):
@@ -140,8 +242,8 @@ class BattlefieldEnv(ParallelEnv):
         self._red_respawn_cooldown = {a: 0 for a in self.red_agents}
 
         self._force_separation()
-        # (Re)build coverage grid points once per episode if enabled
-        if self._coverage_enable:
+        # (Re)build coverage grid points once per episode if coverage or field is enabled
+        if self._coverage_enable or self._field_enable:
             self._build_coverage_grid()
         # 初始化红方是否在最后防线内的集合
         self._red_inside_defense_prev = set(
@@ -156,6 +258,11 @@ class BattlefieldEnv(ParallelEnv):
         # reset coverage accumulators
         self._ep_coverage_sum = 0.0
         self._ep_coverage_count = 0
+        # reset field accumulators
+        self._ep_fieldgap_sum = 0.0
+        self._ep_fieldgap_count = 0
+        # reset gap ema for shaping
+        self._gap_ema = None
 
         observations = {agent: self._get_observation(agent) for agent in self.agents}
         infos = {agent: {} for agent in self.agents}
@@ -571,6 +678,204 @@ class BattlefieldEnv(ParallelEnv):
             self._ep_coverage_count += 1
             for a in infos:
                 infos[a]["coverage_fraction"] = float(frac)
+        # Ring-stay shaping: encourage blue agents to stay between red and green rings
+        try:
+            ring_alpha = float(self._ring_stay_alpha)
+        except Exception:
+            ring_alpha = 0.0
+        if ring_alpha > 0.0:
+            for a in list(rewards.keys()):
+                if str(a).startswith('blue'):
+                    bx, by = self.positions.get(a, (CENTER_X, CENTER_Y))
+                    d = math.hypot(bx - CENTER_X, by - CENTER_Y)
+                    if (d >= LAST_DEFENSE_RADIUS) and (d <= PROTECTION_RADIUS):
+                        add = float(ring_alpha)
+                        rewards[a] = float(np.clip(float(rewards.get(a, 0.0)) + add, -10.0, 10.0))
+                        try:
+                            infos[a]["ring_stay_bonus"] = float(add)
+                        except Exception:
+                            pass
+        # Capability–Demand satisfaction (baseline):
+        # Demand field D(x) = D0 inside protection circle (uniform baseline)
+        # Capability field C(x) = sum_b exp(-||x - p_b||^2 / (2*sigma^2))
+        # Satisfaction S(x) = min(1, k * C(x) / D0); Field gap G = 1 - mean_x S(x)
+        if self._field_enable and self._coverage_den > 0 and self._coverage_pts is not None:
+            gap = self._compute_field_gap()
+            self._ep_fieldgap_sum += float(gap)
+            self._ep_fieldgap_count += 1
+            for a in infos:
+                infos[a]["field_gap"] = float(gap)
+            # Reward shaping (optional) for BLUE agents
+            try:
+                alpha = float(self._field_gap_alpha)
+            except Exception:
+                alpha = 0.0
+            if alpha > 0.0:
+                mode = self._field_gap_mode
+                for a in list(rewards.keys()):
+                    if str(a).startswith("blue"):
+                        r = float(rewards.get(a, 0.0))
+                        if mode == "bonus":
+                            delta = float(alpha * (1.0 - float(gap)))
+                        else:
+                            # default: penalty
+                            delta = float(-alpha * float(gap))
+                        shaped = float(r + delta)
+                        # keep the same clipping range as base blue reward
+                        shaped = float(np.clip(shaped, -10.0, 10.0))
+                        rewards[a] = shaped
+                        # expose applied shaping for debugging
+                        try:
+                            infos[a]["reward_shaping_field"] = float(delta)
+                            infos[a]["field_gap_alpha"] = float(alpha)
+                            infos[a]["field_gap_mode"] = mode
+                        except Exception:
+                            pass
+            # Advanced sector-based team shaping (after basic gap shaping)
+            if self._adv_shape_enable:
+                try:
+                    # 1) Smooth gap
+                    if self._gap_ema is None:
+                        self._gap_ema = float(gap)
+                    else:
+                        self._gap_ema = float(self._gap_ema_beta * self._gap_ema + (1.0 - self._gap_ema_beta) * float(gap))
+                    # 2) Threat detection & prediction
+                    threats = []  # list of (red_id, angle, pred_dist_center)
+                    center = (CENTER_X, CENTER_Y)
+                    for r in self.red_agents:
+                        if r in self.agents:
+                            rx, ry = self.positions[r]
+                            vx, vy = self.velocities.get(r, (0.0, 0.0))
+                            # predict position after k steps (simple linear)
+                            prx = rx + vx * DT * self._threat_pred_steps
+                            pry = ry + vy * DT * self._threat_pred_steps
+                            # clamp to map bounds
+                            prx = float(min(max(0.0, prx), MAP_SIZE))
+                            pry = float(min(max(0.0, pry), MAP_SIZE))
+                            dx = prx - CENTER_X
+                            dy = pry - CENTER_Y
+                            angle = math.atan2(dy, dx)
+                            dist_center = math.hypot(dx, dy)
+                            # Threat if predicted inside protection soon or already inside
+                            if dist_center <= PROTECTION_RADIUS * 1.15:  # predictive margin
+                                threats.append((r, angle, dist_center))
+                    threat_level = 0.0
+                    if len(threats) > 0:
+                        # threat_level: sum of (1 - dist/PROTECTION_RADIUS) clipped
+                        for (_, _, dcen) in threats:
+                            if dcen < PROTECTION_RADIUS:
+                                threat_level += (1.0 - dcen / PROTECTION_RADIUS)
+                            else:
+                                # near boundary -> small threat
+                                threat_level += 0.1
+                    # 3) Sector demand
+                    sector_map = {}  # sector_id -> list(red)
+                    sector_deg = max(5.0, float(self._sector_deg))
+                    for (rid, ang, _) in threats:
+                        sid = int(((ang + math.pi) / (2 * math.pi)) * (360.0 / sector_deg))
+                        sector_map.setdefault(sid, []).append(rid)
+                    demands = {}
+                    for sid, rlist in sector_map.items():
+                        # demand = number of reds capped by max
+                        demands[sid] = min(self._def_max_per_sector, len(rlist))
+                    # 4) Assign blues to sectors by current angle
+                    blue_sector_counts = {}
+                    blue_list_alive = [b for b in self.blue_agents if b in self.agents]
+                    blue_angles = {}
+                    for b in blue_list_alive:
+                        bx, by = self.positions[b]
+                        dx = bx - CENTER_X
+                        dy = by - CENTER_Y
+                        bang = math.atan2(dy, dx)
+                        sid = int(((bang + math.pi) / (2 * math.pi)) * (360.0 / sector_deg))
+                        blue_angles[b] = sid
+                        if sid in demands:  # only count sectors that have threats
+                            blue_sector_counts[sid] = blue_sector_counts.get(sid, 0) + 1
+                    # 5) Saturation & excess
+                    saturation = {}
+                    excess = {}
+                    for sid, dem in demands.items():
+                        have = blue_sector_counts.get(sid, 0)
+                        saturation[sid] = float(min(1.0, have / max(1, dem)))
+                        excess[sid] = max(0, have - dem)
+                    # 6) Dynamic weights
+                    # Sigmoid-like scaling: s = threat_level / (1 + |threat_level|)
+                    sig = threat_level / (1.0 + abs(threat_level)) if threat_level != 0 else 0.0
+                    w_def_dyn = self._w_def_base + self._w_def_gain * sig
+                    w_cover_dyn = self._w_cover_base * (1.0 - sig)
+                    # 7) Components
+                    R_cover = w_cover_dyn * (1.0 - float(self._gap_ema))
+                    if len(saturation) > 0:
+                        R_def = w_def_dyn * (sum(saturation.values()) / float(len(saturation)))
+                    else:
+                        R_def = 0.0
+                    R_excess = - self._w_excess * sum(excess.values()) if len(excess) > 0 else 0.0
+                    # Pre-deploy reward (simple proximity to predicted red positions)
+                    pre_hits_total = 0.0
+                    if len(threats) > 0 and len(blue_list_alive) > 0:
+                        for b in blue_list_alive:
+                            bx, by = self.positions[b]
+                            for (rid, _, _) in threats:
+                                rx, ry = self.positions[rid]
+                                vx, vy = self.velocities.get(rid, (0.0, 0.0))
+                                # predicted near-term position (shorter horizon for placement)
+                                prx = rx + vx * DT * (self._threat_pred_steps * 0.5)
+                                pry = ry + vy * DT * (self._threat_pred_steps * 0.5)
+                                prx = float(min(max(0.0, prx), MAP_SIZE))
+                                pry = float(min(max(0.0, pry), MAP_SIZE))
+                                d = math.hypot(bx - prx, by - pry)
+                                if d <= self._intercept_radius:
+                                    # smooth reward by distance
+                                    pre_hits_total += math.exp(- (d * d) / max(1e-6, (self._intercept_radius ** 2)))
+                    R_pre = 0.0
+                    if pre_hits_total > 0 and len(blue_list_alive) > 0:
+                        R_pre = self._w_predeploy * (pre_hits_total / float(len(blue_list_alive)))
+                    # Cluster penalty (only if low threat)
+                    R_cluster = 0.0
+                    if threat_level < self._cluster_threat_thresh and len(blue_list_alive) > 1:
+                        # pairwise gaussian penalty
+                        cp = 0.0
+                        sig2 = max(1e-6, self._cluster_sigma ** 2)
+                        for i in range(len(blue_list_alive)):
+                            b1 = blue_list_alive[i]
+                            x1, y1 = self.positions[b1]
+                            for j in range(i+1, len(blue_list_alive)):
+                                b2 = blue_list_alive[j]
+                                x2, y2 = self.positions[b2]
+                                d = math.hypot(x1 - x2, y1 - y2)
+                                cp += math.exp(- (d * d) / (2 * sig2))
+                        R_cluster = - self._w_cluster * cp
+                    # Aggregate team shaping
+                    team_shaping = R_cover + R_def + R_excess + R_pre + R_cluster
+                    # Limit magnitude
+                    limit = abs(self._team_shaping_limit)
+                    if team_shaping > limit:
+                        team_shaping = limit
+                    if team_shaping < -limit:
+                        team_shaping = -limit
+                    # Distribute equally to blue agents
+                    if len(blue_list_alive) > 0:
+                        per_blue_add = team_shaping / float(len(blue_list_alive))
+                        for b in blue_list_alive:
+                            if b in rewards:
+                                rewards[b] = float(np.clip(rewards[b] + per_blue_add, -10.0, 10.0))
+                                # info debug details
+                                try:
+                                    infos[b]["team_shaping"] = float(team_shaping)
+                                    infos[b]["per_blue_add"] = float(per_blue_add)
+                                    infos[b]["threat_level"] = float(threat_level)
+                                    if len(saturation) > 0:
+                                        infos[b]["sector_saturation_mean"] = float(sum(saturation.values())/len(saturation))
+                                    infos[b]["cover_component"] = float(R_cover)
+                                    infos[b]["def_component"] = float(R_def)
+                                    infos[b]["excess_component"] = float(R_excess)
+                                    infos[b]["predeploy_component"] = float(R_pre)
+                                    infos[b]["cluster_component"] = float(R_cluster)
+                                except Exception:
+                                    pass
+                except Exception:
+                    # Fail silently to avoid breaking base env on shaping errors
+                    pass
         # 安全成本：蓝色智能体远离基地（超出保护圈）记为 cost=1.0，否则 0.0
         # 同时在 info 中提供到中心距离，便于外部调试
         for a in infos:
@@ -600,27 +905,40 @@ class BattlefieldEnv(ParallelEnv):
         return observations, rewards, terminations, truncations, infos
 
     def _build_coverage_grid(self):
-        """Precompute raster points inside the protection circle for coverage approximation."""
+        """Precompute raster points for coverage approximation.
+
+        If self._coverage_annulus is True, only include points whose distance from center is
+        within [LAST_DEFENSE_RADIUS, PROTECTION_RADIUS]; else include full protection disk.
+        """
         N = max(8, int(self._coverage_grid))
-        # Uniform grid over protection circle bounding box
-        radius = PROTECTION_RADIUS
-        xmin = CENTER_X - radius
-        xmax = CENTER_X + radius
-        ymin = CENTER_Y - radius
-        ymax = CENTER_Y + radius
-        # Center points of grid cells
+        outer = PROTECTION_RADIUS
+        inner = LAST_DEFENSE_RADIUS if self._coverage_annulus else 0.0
+        xmin = CENTER_X - outer
+        xmax = CENTER_X + outer
+        ymin = CENTER_Y - outer
+        ymax = CENTER_Y + outer
         xs = np.linspace(xmin, xmax, N, dtype=np.float32)
         ys = np.linspace(ymin, ymax, N, dtype=np.float32)
         xx, yy = np.meshgrid(xs, ys, indexing='xy')
         dx = xx - CENTER_X
         dy = yy - CENTER_Y
-        mask = (dx*dx + dy*dy) <= (radius*radius)
+        d2 = dx*dx + dy*dy
+        outer_mask = d2 <= (outer * outer)
+        if inner > 0.0:
+            inner_mask = d2 >= (inner * inner)
+            mask = outer_mask & inner_mask
+        else:
+            mask = outer_mask
         pts = np.stack([xx[mask], yy[mask]], axis=1)
-        self._coverage_pts = pts  # shape [K,2]
+        self._coverage_pts = pts
         self._coverage_den = int(pts.shape[0])
 
     def _compute_coverage_fraction(self):
-        """Compute union coverage of blue capture ranges over precomputed protection points."""
+        """Compute union coverage of blue capture ranges over precomputed grid points.
+
+        When annulus mode is enabled, denominator is number of raster points in ring
+        (LAST_DEFENSE_RADIUS <= r <= PROTECTION_RADIUS). Otherwise it is full protection disk.
+        """
         pts = self._coverage_pts
         if pts is None or self._coverage_den <= 0:
             return 0.0
@@ -636,6 +954,45 @@ class BattlefieldEnv(ParallelEnv):
                 union_mask |= inside
         covered = int(np.count_nonzero(union_mask))
         return float(covered) / float(self._coverage_den)
+
+    def _compute_field_gap(self):
+        """Compute field gap = 1 - mean_x min(1, k * C(x) / D0), using uniform demand and Gaussian capability.
+
+        - Uses precomputed protection grid points in self._coverage_pts for efficiency.
+        - C(x) = sum over blue agents of exp(-||x - p_b||^2 / (2*sigma^2)).
+        - D0 is uniform baseline demand (self._field_demand).
+        - k is a scaling factor (self._field_scale).
+        """
+        pts = self._coverage_pts
+        if pts is None or self._coverage_den <= 0:
+            return 1.0  # no information -> maximum gap
+        # Blue positions matrix Bx2
+        blues = [b for b in self.blue_agents if b in self.agents]
+        if len(blues) == 0:
+            return 1.0
+        B = len(blues)
+        P = pts.shape[0]
+        # Stack blue positions
+        bp = np.array([self.positions.get(b, (CENTER_X, CENTER_Y)) for b in blues], dtype=np.float32)  # [B,2]
+        # Compute squared distances between all pts and all blues: [P,B]
+        # (x - mu)^2 = (x^2 + mu^2 - 2 x·mu)
+        x2 = np.sum(pts*pts, axis=1, keepdims=True)             # [P,1]
+        m2 = np.sum(bp*bp, axis=1, keepdims=True).T             # [1,B]
+        cross = pts @ bp.T                                      # [P,B]
+        d2 = x2 + m2 - 2.0 * cross                              # [P,B]
+        sigma2 = max(1e-6, float(self._field_sigma) ** 2)
+        # Capability per point: sum_b exp(-d2/(2*sigma^2))
+        C = np.exp(-d2 / (2.0 * sigma2)).sum(axis=1)            # [P]
+        # Satisfaction via concave saturating function: min(1, z)
+        D0 = max(1e-6, float(self._field_demand))
+        k = float(self._field_scale)
+        S = np.minimum(1.0, (k * C) / D0)                       # [P]
+        mean_S = float(np.mean(S))
+        gap = float(1.0 - mean_S)
+        # clamp
+        if not np.isfinite(gap):
+            gap = 1.0
+        return float(np.clip(gap, 0.0, 1.0))
     
     def _is_inside_last_defense(self, pos):
         x, y = pos

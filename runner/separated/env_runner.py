@@ -30,13 +30,17 @@ class EnvRunner(Runner):
         self._avg_captures_history = []
         self._avg_red_breaks_history = []
         self._avg_coverage_history = []
+        # Normalized coverage history (avg_coverage_per_episode / theoretical_max)
+        self._normalized_coverage_history = []
+        # Optional peak/last-k coverage histories per episode (averaged per log window)
+        self._avg_cov_peak_history = []
+        self._avg_cov_lastk_history = []
         # --- Real-episode stats & window diagnostics ---
         # Per-env accumulator of blue-team returns within the current real episode
-        from typing import List
         import numpy as _np
         self._ep_blue_return_acc = _np.zeros((self.n_rollout_threads,), dtype=_np.float64)
         # Completed real-episode blue returns collected since last log
-        self._ep_blue_returns_since_log: List[float] = []
+        self._ep_blue_returns_since_log = []
         # Window diagnostics: count non-zero blue rewards and total blue reward entries
         self._win_blue_nz = 0
         self._win_blue_total = 0
@@ -60,6 +64,26 @@ class EnvRunner(Runner):
         self._ep_cov_sum = np.zeros((self.n_rollout_threads,), dtype=np.float64)
         self._ep_cov_cnt = np.zeros((self.n_rollout_threads,), dtype=np.int32)
         self._ep_coverage_since_log = []
+        # Keep step-level coverage traces per env to compute peak/last-k stats
+        self._cov_trace = [[] for _ in range(self.n_rollout_threads)]
+        # Last-k window for end-of-episode coverage stat (default 50 steps)
+        try:
+            self._cov_lastk = int(float(os.environ.get("BF_COVERAGE_LASTK", 50)))
+        except Exception:
+            self._cov_lastk = 50
+        # Theoretical maximum coverage fraction for normalization
+        # Default uses current battlefield constants (n_blue=3, R_cap=1.5+0.5+10, R_prot=35) -> ~0.353
+        try:
+            _denv = float(os.environ.get("BF_COVERAGE_THEORETICAL_MAX", "nan"))
+            if _denv == _denv:  # not NaN
+                self._coverage_theoretical_max = float(max(1e-8, _denv))
+            else:
+                raise ValueError
+        except Exception:
+            n_blue = 3.0
+            r_cap = 1.5 + 0.5 + 10.0
+            r_prot = 35.0
+            self._coverage_theoretical_max = float(min(1.0, n_blue * (r_cap / r_prot) ** 2))
         # Cache blue indices once
         try:
             agent_names = getattr(self.envs.envs[0], "agent_names", None)
@@ -199,6 +223,8 @@ class EnvRunner(Runner):
                             try:
                                 self._ep_cov_sum[i] += float(cov)
                                 self._ep_cov_cnt[i] += 1
+                                # record step-level coverage for peak/last-k stats
+                                self._cov_trace[i].append(float(cov))
                             except Exception:
                                 pass
                     except Exception:
@@ -233,8 +259,32 @@ class EnvRunner(Runner):
                                         self._ep_coverage_since_log.append(float(self._ep_cov_sum[i] / float(self._ep_cov_cnt[i])))
                                 except Exception:
                                     pass
+                                # compute peak and last-k coverage for this finished episode
+                                try:
+                                    if isinstance(self._cov_trace[i], list) and len(self._cov_trace[i]) > 0:
+                                        ep_cov_peak = float(max(self._cov_trace[i]))
+                                        k = int(max(1, self._cov_lastk))
+                                        arr = np.asarray(self._cov_trace[i], dtype=np.float32)
+                                        ep_cov_lastk = float(np.mean(arr[-k:])) if arr.size > 0 else 0.0
+                                    else:
+                                        ep_cov_peak = 0.0
+                                        ep_cov_lastk = 0.0
+                                    # Initialize containers if missing
+                                    if not hasattr(self, "_ep_cov_peak_since_log"):
+                                        self._ep_cov_peak_since_log = []
+                                    if not hasattr(self, "_ep_cov_lastk_since_log"):
+                                        self._ep_cov_lastk_since_log = []
+                                    self._ep_cov_peak_since_log.append(ep_cov_peak)
+                                    self._ep_cov_lastk_since_log.append(ep_cov_lastk)
+                                except Exception:
+                                    pass
+                                # reset per-episode coverage accumulators/traces
                                 self._ep_cov_sum[i] = 0.0
                                 self._ep_cov_cnt[i] = 0
+                                try:
+                                    self._cov_trace[i].clear()
+                                except Exception:
+                                    self._cov_trace[i] = []
                 except Exception:
                     pass
 
@@ -468,9 +518,24 @@ class EnvRunner(Runner):
                         avg_captures_per_ep = float(np.mean(self._ep_captures_since_log)) if len(self._ep_captures_since_log) > 0 else 0.0
                         avg_red_breach_per_ep = float(np.mean(self._ep_red_success_since_log)) if len(self._ep_red_success_since_log) > 0 else 0.0
                         avg_coverage_per_ep = float(np.mean(self._ep_coverage_since_log)) if len(self._ep_coverage_since_log) > 0 else 0.0
+                        # peak and last-k coverage per episode
+                        avg_cov_peak_per_ep = float(np.mean(getattr(self, "_ep_cov_peak_since_log", []))) if getattr(self, "_ep_cov_peak_since_log", None) and len(self._ep_cov_peak_since_log) > 0 else 0.0
+                        avg_cov_lastk_per_ep = float(np.mean(getattr(self, "_ep_cov_lastk_since_log", []))) if getattr(self, "_ep_cov_lastk_since_log", None) and len(self._ep_cov_lastk_since_log) > 0 else 0.0
+                        # normalized coverage (w.r.t. theoretical max)
+                        try:
+                            denom = float(max(1e-8, self._coverage_theoretical_max))
+                            normalized_coverage_per_ep = float(min(1.0, max(0.0, avg_coverage_per_ep / denom)))
+                        except Exception:
+                            normalized_coverage_per_ep = 0.0
                         print(
-                            "avg captures/episode={:.3f}  avg red_breaks/episode={:.3f}  avg coverage/episode={:.2%}".format(
-                                avg_captures_per_ep, avg_red_breach_per_ep, avg_coverage_per_ep
+                            "avg captures/episode={:.3f}  avg red_breaks/episode={:.3f}  avg coverage/episode={:.2%}  norm_coverage={:.2%}  peak={:.2%}  last{}={:.2%}".format(
+                                avg_captures_per_ep,
+                                avg_red_breach_per_ep,
+                                avg_coverage_per_ep,
+                                normalized_coverage_per_ep,
+                                avg_cov_peak_per_ep,
+                                int(self._cov_lastk),
+                                avg_cov_lastk_per_ep,
                             )
                         )
                         try:
@@ -480,6 +545,9 @@ class EnvRunner(Runner):
                             self.writter.add_scalar("events/avg_captures_per_episode", float(avg_captures_per_ep), total_num_steps)
                             self.writter.add_scalar("events/avg_red_breaks_per_episode", float(avg_red_breach_per_ep), total_num_steps)
                             self.writter.add_scalar("events/avg_coverage_per_episode", float(avg_coverage_per_ep), total_num_steps)
+                            self.writter.add_scalar("events/normalized_coverage_per_episode", float(normalized_coverage_per_ep), total_num_steps)
+                            self.writter.add_scalar("events/avg_coverage_peak_per_episode", float(avg_cov_peak_per_ep), total_num_steps)
+                            self.writter.add_scalar("events/avg_coverage_last{}_per_episode".format(int(self._cov_lastk)), float(avg_cov_lastk_per_ep), total_num_steps)
                         except Exception:
                             pass
                         # Persist per-log histories and export CSV/PNG
@@ -489,6 +557,9 @@ class EnvRunner(Runner):
                             self._avg_captures_history.append(avg_captures_per_ep)
                             self._avg_red_breaks_history.append(avg_red_breach_per_ep)
                             self._avg_coverage_history.append(avg_coverage_per_ep)
+                            self._normalized_coverage_history.append(normalized_coverage_per_ep)
+                            self._avg_cov_peak_history.append(avg_cov_peak_per_ep)
+                            self._avg_cov_lastk_history.append(avg_cov_lastk_per_ep)
                             # Ensure episode index aligned
                             if not (hasattr(self, '_blue_ep_index') and len(self._blue_ep_index) > 0 and self._blue_ep_index[-1] == int(episode)):
                                 self._blue_ep_index.append(int(episode))
@@ -516,6 +587,16 @@ class EnvRunner(Runner):
                             pass
                         try:
                             self._ep_coverage_since_log.clear()
+                        except Exception:
+                            pass
+                        try:
+                            if hasattr(self, "_ep_cov_peak_since_log"):
+                                self._ep_cov_peak_since_log.clear()
+                        except Exception:
+                            pass
+                        try:
+                            if hasattr(self, "_ep_cov_lastk_since_log"):
+                                self._ep_cov_lastk_since_log.clear()
                         except Exception:
                             pass
                         self._win_total_captures = 0
@@ -595,6 +676,18 @@ class EnvRunner(Runner):
                 csv_path = os.path.join(save_dir, "avg_coverage_per_episode.csv")
                 data = _np.column_stack([idx, _np.array(self._avg_coverage_history, dtype=_np.float32)])
                 _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,avg_coverage_per_episode", comments="")
+            if len(self._normalized_coverage_history) == len(idx):
+                csv_path = os.path.join(save_dir, "normalized_coverage_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._normalized_coverage_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,normalized_coverage_per_episode", comments="")
+            if len(self._avg_cov_peak_history) == len(idx):
+                csv_path = os.path.join(save_dir, "avg_coverage_peak_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._avg_cov_peak_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,avg_coverage_peak_per_episode", comments="")
+            if len(self._avg_cov_lastk_history) == len(idx):
+                csv_path = os.path.join(save_dir, f"avg_coverage_last{int(getattr(self,'_cov_lastk',50))}_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._avg_cov_lastk_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header=f"episode,avg_coverage_last{int(getattr(self,'_cov_lastk',50))}_per_episode", comments="")
         except Exception:
             pass
 
@@ -657,6 +750,39 @@ class EnvRunner(Runner):
                 plt.legend()
                 plt.tight_layout()
                 plt.savefig(os.path.join(save_dir, "avg_coverage_per_episode.png"), dpi=150)
+                plt.close()
+            # normalized coverage
+            if len(self._normalized_coverage_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._normalized_coverage_history, label="normalized_coverage_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel("Normalized Coverage / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, "normalized_coverage_per_episode.png"), dpi=150)
+                plt.close()
+            # peak coverage per episode (avg across window)
+            if len(self._avg_cov_peak_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._avg_cov_peak_history, label="avg_coverage_peak_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel("Peak Coverage / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, "avg_coverage_peak_per_episode.png"), dpi=150)
+                plt.close()
+            # last-k coverage per episode (avg across window)
+            if len(self._avg_cov_lastk_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._avg_cov_lastk_history, label=f"avg_coverage_last{int(getattr(self,'_cov_lastk',50))}_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel(f"Last {int(getattr(self,'_cov_lastk',50))} Avg Coverage / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, f"avg_coverage_last{int(getattr(self,'_cov_lastk',50))}_per_episode.png"), dpi=150)
                 plt.close()
         except Exception:
             pass
