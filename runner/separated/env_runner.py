@@ -57,6 +57,8 @@ class EnvRunner(Runner):
         # Capture statistics: per-env episode accumulator and windowed totals
         self._ep_captures = np.zeros((self.n_rollout_threads,), dtype=np.int32)
         self._ep_captures_since_log = []
+        # Per-episode intercept rate (captures / (captures + red_breaks)) collected since last log
+        self._ep_intercept_since_log = []
         # red success per-episode since last log (for windowed averaging)
         self._ep_red_success_since_log = []
         self._win_total_captures = 0
@@ -109,6 +111,8 @@ class EnvRunner(Runner):
             self._last_log_time = float(time.time())
         except Exception:
             self._last_log_time = None
+        # History for exported per-log intercept rates
+        self._avg_intercept_history = []
 
     def run(self):
         self.warmup()
@@ -249,6 +253,18 @@ class EnvRunner(Runner):
                                     pass
                                 try:
                                     self._ep_red_success_since_log.append(int(self._ep_red_success[i]))
+                                except Exception:
+                                    pass
+                                # compute per-episode intercept rate = captures / (captures + red_breaks)
+                                try:
+                                    cap_val = int(self._ep_captures[i])
+                                    red_val = int(self._ep_red_success[i])
+                                    denom = cap_val + red_val
+                                    if denom > 0:
+                                        self._ep_intercept_since_log.append(float(cap_val) / float(denom))
+                                    else:
+                                        # No finished red outcome this episode: append 0.0 (will be ignored in averages if desired)
+                                        self._ep_intercept_since_log.append(0.0)
                                 except Exception:
                                     pass
                                 self._ep_red_success[i] = 0
@@ -518,6 +534,8 @@ class EnvRunner(Runner):
                         avg_captures_per_ep = float(np.mean(self._ep_captures_since_log)) if len(self._ep_captures_since_log) > 0 else 0.0
                         avg_red_breach_per_ep = float(np.mean(self._ep_red_success_since_log)) if len(self._ep_red_success_since_log) > 0 else 0.0
                         avg_coverage_per_ep = float(np.mean(self._ep_coverage_since_log)) if len(self._ep_coverage_since_log) > 0 else 0.0
+                        # Average per-episode intercept rate for reds: captures / (captures + red_breaks)
+                        avg_intercept_per_ep = float(np.mean(self._ep_intercept_since_log)) if len(self._ep_intercept_since_log) > 0 else 0.0
                         # peak and last-k coverage per episode
                         avg_cov_peak_per_ep = float(np.mean(getattr(self, "_ep_cov_peak_since_log", []))) if getattr(self, "_ep_cov_peak_since_log", None) and len(self._ep_cov_peak_since_log) > 0 else 0.0
                         avg_cov_lastk_per_ep = float(np.mean(getattr(self, "_ep_cov_lastk_since_log", []))) if getattr(self, "_ep_cov_lastk_since_log", None) and len(self._ep_cov_lastk_since_log) > 0 else 0.0
@@ -528,9 +546,10 @@ class EnvRunner(Runner):
                         except Exception:
                             normalized_coverage_per_ep = 0.0
                         print(
-                            "avg captures/episode={:.3f}  avg red_breaks/episode={:.3f}  avg coverage/episode={:.2%}  norm_coverage={:.2%}  peak={:.2%}  last{}={:.2%}".format(
+                            "avg captures/episode={:.3f}  avg red_breaks/episode={:.3f}  avg intercept_rate={:.3f}  avg coverage/episode={:.2%}  norm_coverage={:.2%}  peak={:.2%}  last{}={:.2%}".format(
                                 avg_captures_per_ep,
                                 avg_red_breach_per_ep,
+                                avg_intercept_per_ep,
                                 avg_coverage_per_ep,
                                 normalized_coverage_per_ep,
                                 avg_cov_peak_per_ep,
@@ -548,6 +567,7 @@ class EnvRunner(Runner):
                             self.writter.add_scalar("events/normalized_coverage_per_episode", float(normalized_coverage_per_ep), total_num_steps)
                             self.writter.add_scalar("events/avg_coverage_peak_per_episode", float(avg_cov_peak_per_ep), total_num_steps)
                             self.writter.add_scalar("events/avg_coverage_last{}_per_episode".format(int(self._cov_lastk)), float(avg_cov_lastk_per_ep), total_num_steps)
+                            self.writter.add_scalar("events/avg_red_intercept_rate_per_episode", float(avg_intercept_per_ep), total_num_steps)
                         except Exception:
                             pass
                         # Persist per-log histories and export CSV/PNG
@@ -560,6 +580,7 @@ class EnvRunner(Runner):
                             self._normalized_coverage_history.append(normalized_coverage_per_ep)
                             self._avg_cov_peak_history.append(avg_cov_peak_per_ep)
                             self._avg_cov_lastk_history.append(avg_cov_lastk_per_ep)
+                            self._avg_intercept_history.append(avg_intercept_per_ep)
                             # Ensure episode index aligned
                             if not (hasattr(self, '_blue_ep_index') and len(self._blue_ep_index) > 0 and self._blue_ep_index[-1] == int(episode)):
                                 self._blue_ep_index.append(int(episode))
@@ -579,6 +600,10 @@ class EnvRunner(Runner):
                         # reset episode-level windows
                         try:
                             self._ep_captures_since_log.clear()
+                        except Exception:
+                            pass
+                        try:
+                            self._ep_intercept_since_log.clear()
                         except Exception:
                             pass
                         try:
@@ -688,6 +713,10 @@ class EnvRunner(Runner):
                 csv_path = os.path.join(save_dir, f"avg_coverage_last{int(getattr(self,'_cov_lastk',50))}_per_episode.csv")
                 data = _np.column_stack([idx, _np.array(self._avg_cov_lastk_history, dtype=_np.float32)])
                 _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header=f"episode,avg_coverage_last{int(getattr(self,'_cov_lastk',50))}_per_episode", comments="")
+            if len(self._avg_intercept_history) == len(idx):
+                csv_path = os.path.join(save_dir, "avg_red_intercept_rate_per_episode.csv")
+                data = _np.column_stack([idx, _np.array(self._avg_intercept_history, dtype=_np.float32)])
+                _np.savetxt(csv_path, data, fmt=["%d", "%.6f"], delimiter=",", header="episode,avg_red_intercept_rate_per_episode", comments="")
         except Exception:
             pass
 
@@ -783,6 +812,17 @@ class EnvRunner(Runner):
                 plt.legend()
                 plt.tight_layout()
                 plt.savefig(os.path.join(save_dir, f"avg_coverage_last{int(getattr(self,'_cov_lastk',50))}_per_episode.png"), dpi=150)
+                plt.close()
+            # red intercept rate
+            if len(self._avg_intercept_history) == len(idx):
+                plt.figure(figsize=(8, 3))
+                plt.plot(idx, self._avg_intercept_history, label="avg_red_intercept_rate_per_episode")
+                plt.xlabel("Episode")
+                plt.ylabel("Avg Red Intercept Rate / Episode")
+                plt.grid(True, alpha=0.3)
+                plt.legend()
+                plt.tight_layout()
+                plt.savefig(os.path.join(save_dir, "avg_red_intercept_rate_per_episode.png"), dpi=150)
                 plt.close()
         except Exception:
             pass

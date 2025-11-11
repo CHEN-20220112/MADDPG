@@ -96,6 +96,12 @@ class BattlefieldParallelEnv(object):
             self._safe_other_vel = (str(_ov).lower() not in ["0", "false", "no"])  # predict teammates with velocity
         except Exception:
             self._safe_other_vel = True
+        # Strict stop switch: if no feasible blending coefficient s exists to satisfy constraints, force full stop.
+        try:
+            _strict = os.environ.get("BF_IMPROVER_STRICT_STOP", "1")
+            self._strict_stop = (str(_strict).lower() not in ["0", "false", "no"])  # type: ignore
+        except Exception:
+            self._strict_stop = True
         # cache constants used by the safety filter
         self._BF = BF
         if BF is not None:
@@ -322,6 +328,7 @@ class BattlefieldParallelEnv(object):
             s_high = 1.0
             a_raw = None
             a_bkp = None
+            infeasible = False  # track whether constraints render blending impossible
             for (a, b, _meta) in constraints:
                 a = np.array(a, dtype=np.float32)
                 num = float(b - float(a.dot(u_bkp)))
@@ -332,8 +339,9 @@ class BattlefieldParallelEnv(object):
                         # Always satisfied; no effect
                         continue
                     else:
-                        # Infeasible with this parameterization -> force s=0
+                        # Infeasible with this parameterization -> mark infeasible (will stop if strict)
                         s_high = 0.0
+                        infeasible = True
                         break
                 s_bound = num / den
                 if den > 0:
@@ -343,6 +351,7 @@ class BattlefieldParallelEnv(object):
                     # s >= s_bound
                     s_low = max(s_low, s_bound)
                 if s_low > s_high:
+                    infeasible = True
                     break
 
             # Intersect with [0,1]
@@ -350,15 +359,28 @@ class BattlefieldParallelEnv(object):
             s_high = min(self._safe_smax, s_high)
             if s_low > s_high:
                 s_star = 0.0
+                infeasible = True
             else:
                 # pick the largest feasible s to stay as close to raw as possible
                 s_star = s_high
             s_star = float(np.clip(s_star, 0.0, 1.0))
 
             u_safe = (s_star * u_raw + (1.0 - s_star) * u_bkp).astype(np.float32)
-            # if extremely small, stop
-            if self._norm(u_safe) < 1e-6:
+            # Strict stop conditions:
+            # 1) infeasible constraint set and strict mode enabled
+            # 2) resulting blended action still predicts collision
+            # 3) extremely small magnitude (already near stop)
+            if self._strict_stop and infeasible:
                 u_safe = np.zeros(2, dtype=np.float32)
+            else:
+                # secondary safety check; if blended action still unsafe, force stop
+                try:
+                    if self._predict_collision_blue(name, u_safe):
+                        u_safe = np.zeros(2, dtype=np.float32)
+                except Exception:
+                    pass
+                if self._norm(u_safe) < 1e-6:
+                    u_safe = np.zeros(2, dtype=np.float32)
             # clip back to [-1, 1]
             u_safe = np.clip(u_safe, -1.0, 1.0).astype(np.float32)
             act_dict[name] = u_safe
