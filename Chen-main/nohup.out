@@ -1,0 +1,43 @@
+choose to use gpu...
+
+ Scenario battlefield_v0 Algo mappo Exp bf_longrun_noimprover updates 0/31 episodes, total num timesteps 6400/200000, time=10.6s  intv=10.6s  FPS 603.
+
+blue episode reward sum: 103.11905161539714
+avg blue_collisions/episode=3.438  avg improver_interventions/episode=8.688
+avg captures/episode=6.188  avg red_breaks/episode=9.750  avg intercept_rate=0.378  avg coverage/episode=8.23%  norm_coverage=23.34%  peak=31.02%  last50=3.41%
+
+ Scenario battlefield_v0 Algo mappo Exp bf_longrun_noimprover updates 5/31 episodes, total num timesteps 38400/200000, time=62.8s  intv=52.2s  FPS 611.
+
+blue episode reward sum: 119.34632873535156
+avg blue_collisions/episode=3.181  avg improver_interventions/episode=9.306
+avg captures/episode=7.019  avg red_breaks/episode=9.250  avg intercept_rate=0.408  avg coverage/episode=10.15%  norm_coverage=28.78%  peak=31.17%  last50=5.48%
+
+ Scenario battlefield_v0 Algo mappo Exp bf_longrun_noimprover updates 10/31 episodes, total num timesteps 70400/200000, time=112.6s  intv=49.8s  FPS 624.
+
+blue episode reward sum: 147.2646942138672
+avg blue_collisions/episode=3.650  avg improver_interventions/episode=11.444
+avg captures/episode=7.175  avg red_breaks/episode=8.919  avg intercept_rate=0.430  avg coverage/episode=12.12%  norm_coverage=34.36%  peak=31.67%  last50=7.91%
+
+ Scenario battlefield_v0 Algo mappo Exp bf_longrun_noimprover updates 15/31 episodes, total num timesteps 102400/200000, time=163.2s  intv=50.5s  FPS 627.
+
+blue episode reward sum: 159.64071655273438
+avg blue_collisions/episode=4.713  avg improver_interventions/episode=15.281
+avg captures/episode=8.081  avg red_breaks/episode=7.844  avg intercept_rate=0.495  avg coverage/episode=15.00%  norm_coverage=42.52%  peak=32.42%  last50=11.56%
+
+ Scenario battlefield_v0 Algo mappo Exp bf_longrun_noimprover updates 20/31 episodes, total num timesteps 134400/200000, time=214.2s  intv=51.1s  FPS 627.
+
+blue episode reward sum: 194.1349334716797
+avg blue_collisions/episode=6.631  avg improver_interventions/episode=22.406
+avg captures/episode=9.050  avg red_breaks/episode=6.575  avg intercept_rate=0.573  avg coverage/episode=18.79%  norm_coverage=53.29%  peak=33.43%  last50=17.82%
+
+ Scenario battlefield_v0 Algo mappo Exp bf_longrun_noimprover updates 25/31 episodes, total num timesteps 166400/200000, time=272.0s  intv=57.8s  FPS 611.
+
+blue episode reward sum: 203.21720377604166
+avg blue_collisions/episode=7.156  avg improver_interventions/episode=25.331
+avg captures/episode=9.338  avg red_breaks/episode=6.319  avg intercept_rate=0.589  avg coverage/episode=19.53%  norm_coverage=55.37%  peak=33.85%  last50=18.61%
+
+ Scenario battlefield_v0 Algo mappo Exp bf_longrun_noimprover updates 30/31 episodes, total num timesteps 198400/200000, time=330.0s  intv=58.0s  FPS 601.
+
+blue episode reward sum: 220.23551432291666
+avg blue_collisions/episode=7.263  avg improver_interventions/episode=27.869
+avg captures/episode=10.025  avg red_breaks/episode=5.600  avg intercept_rate=0.636  avg coverage/episode=20.55%  norm_coverage=58.28%  peak=33.36%  last50=19.50%
