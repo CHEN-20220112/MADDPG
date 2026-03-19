@@ -1,0 +1,6 @@
+train_step,episode,mean_adv_episode_reward,adv_agent_reward_means,mean_adv_obstacle_collisions_per_episode,elapsed_sec
+25,1,0.0,"[0.0, 0.0, 0.0]",2.0,0.911
+50,2,0.0,"[0.0, 0.0, 0.0]",0.0,0.217
+75,3,0.0,"[0.0, 0.0, 0.0]",2.0,0.204
+100,4,0.0,"[0.0, 0.0, 0.0]",0.0,0.199
+125,5,0.0,"[0.0, 0.0, 0.0]",1.0,0.218
